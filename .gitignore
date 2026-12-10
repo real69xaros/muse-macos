@@ -1,0 +1,6 @@
+Muse.xcodeproj/
+build/
+dmg/
+*.dmg
+build.log
+.DS_Store

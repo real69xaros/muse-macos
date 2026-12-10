@@ -1,0 +1,52 @@
+name: Muse
+options:
+  bundleIdPrefix: space.usemuse
+  deploymentTarget:
+    macOS: "13.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "1.0.7"
+    CURRENT_PROJECT_VERSION: "8"
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: ""
+targets:
+  Muse:
+    type: application
+    platform: macOS
+    sources:
+      - path: Muse/Core
+      - path: Muse/UI
+      - path: Muse/Resources/i18n
+        buildPhase: resources
+      - path: Muse/Assets.xcassets
+    info:
+      path: Muse/Info.plist
+      properties:
+        CFBundleName: Muse
+        CFBundleDisplayName: Muse
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        LSApplicationCategoryType: public.app-category.music
+        NSHumanReadableCopyright: "© Muse · usemuse.space"
+        NSHighResolutionCapable: true
+        NSSupportsAutomaticGraphicsSwitching: true
+        ITSAppUsesNonExemptEncryption: false
+        CFBundleURLTypes:
+          - CFBundleURLName: space.usemuse.muse
+            CFBundleURLSchemes: [muse]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: space.usemuse.muse
+        PRODUCT_NAME: Muse
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Intel + Apple Silicon in one app
+        ARCHS: "arm64 x86_64"
+        ONLY_ACTIVE_ARCH: NO
+        # Ad-hoc signed (no Apple developer account): first launch = right-click → Open
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+        COMBINE_HIDPI_IMAGES: YES
