@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import Foundation
 import MediaPlayer
+import QuartzCore
 import SwiftUI
 
 /// The playback position on its own: it changes every tick, so only the views that show it
@@ -50,9 +51,7 @@ final class Player: ObservableObject {
     var onPlaybackChange: (() -> Void)?
     /// Quit/terminate: clear friends presence with trackId null (bypasses the settle delay).
     var onQuitClear: (() -> Void)?
-    /// True while SocialStore applies the Jam's state (nothing is sent back).
-    private var jamApplying = false
-    private var inJam: Bool { jamHook?.jamActive == true && !jamApplying }
+    private var inJam: Bool { jamHook?.jamActive == true }
     /// In a Jam without control: shows the hint and returns true.
     private func jamDenied() -> Bool {
         guard inJam, jamHook?.jamCanControl == false else { return false }
@@ -471,35 +470,11 @@ final class Player: ObservableObject {
             if let j = queue.indices.first(where: { $0 > i && lib.byId[queue[$0]] != nil }) { load(j, autoplay: autoplay) } else { pause() }
             return
         }
-        // downloaded songs play from the phone (offline, no data); everything else streams
-        guard let url = Downloads.shared.localURL(t.id) ?? API.shared.streamURL(t, low: API.shared.dataSaver) else { return }
+        guard let item = makeItem(t) else { return }
         index = i
         position = at
         duration = t.duration
-        let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 30
-        Equalizer.attach(to: item)
-        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
-        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.ended() }
-        }
-        // the stream broke off mid-song: go on with the next one instead of going quiet
-        if let o = failObserver { NotificationCenter.default.removeObserver(o) }
-        failObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.next(fade: 0) }
-        }
-        statusObserver = item.observe(\.status, options: [.new]) { [weak self] it, _ in
-            let failed = it.status == .failed
-            let dur = it.duration.seconds
-            Task { @MainActor in
-                guard let self else { return }
-                if dur.isFinite && dur > 0 { self.duration = dur }
-                if failed {
-                    self.store?.showToast(tr("Δεν ήταν δυνατή η αναπαραγωγή του τραγουδιού"))
-                    self.next(fade: 0)
-                }
-            }
-        }
+        observeItem(item)
         // crossfade: the song playing now goes on fading out on the other player
         let fadeSecs = (fade > 0 && autoplay && isPlaying && player.currentItem != nil && player.timeControlStatus == .playing) ? fade : 0
         finishFade()
@@ -531,9 +506,49 @@ final class Player: ObservableObject {
         }
     }
 
+    /// A player item for a song: downloaded songs play from the device (offline, no data), everything
+    /// else streams. EQ attached; the time-domain stretch keeps the pitch when a Jam nudges the speed.
+    private func makeItem(_ t: Track) -> AVPlayerItem? {
+        guard let url = Downloads.shared.localURL(t.id) ?? API.shared.streamURL(t, low: API.shared.dataSaver) else { return nil }
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 30
+        item.audioTimePitchAlgorithm = .timeDomain
+        Equalizer.attach(to: item)
+        return item
+    }
+
+    /// End / failure / status events of the song now playing.
+    private func observeItem(_ item: AVPlayerItem) {
+        if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.ended() }
+        }
+        // the stream broke off mid-song: go on with the next one instead of going quiet
+        if let o = failObserver { NotificationCenter.default.removeObserver(o) }
+        failObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.next(fade: 0) }
+        }
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
+            let failed = it.status == .failed
+            let dur = it.duration.seconds
+            Task { @MainActor in
+                guard let self else { return }
+                if dur.isFinite && dur > 0 { self.duration = dur }
+                if failed {
+                    self.store?.showToast(tr("Δεν ήταν δυνατή η αναπαραγωγή του τραγουδιού"))
+                    self.next(fade: 0)
+                }
+            }
+        }
+    }
+
     func play() {
         if jamDenied() { return }
-        defer { if inJam { jamHook?.jamLocalChange() } }
+        if inJam {
+            // everyone starts together at the server's anchor (the sync loop starts this player)
+            jamHook?.jamLocalChange(playing: true, positionMs: nil)
+            return
+        }
         guard player.currentItem != nil else {
             if let i = index { load(i, autoplay: true, at: position) }
             return
@@ -545,8 +560,12 @@ final class Player: ObservableObject {
 
     func pause() {
         if jamDenied() { return }
-        defer { if inJam { jamHook?.jamLocalChange() } }
+        defer { if inJam { jamHook?.jamLocalChange(playing: false, positionMs: nil) } }
         finishFade()
+        if inJam {
+            jamCancelStart()
+            jamCancelSwitch()
+        }
         player.pause()
         isPlaying = false
         updateNowPlaying()
@@ -582,7 +601,12 @@ final class Player: ObservableObject {
 
     func seek(_ s: Double) {
         if jamDenied() { return }
-        defer { if inJam { jamHook?.jamLocalChange() } }
+        if inJam {
+            // the slider shows it now; playback moves with the Jam's new anchor
+            position = s
+            jamHook?.jamLocalChange(playing: nil, positionMs: s * 1000)
+            return
+        }
         position = s
         player.seek(to: CMTime(seconds: s, preferredTimescale: 600)) { [weak self] _ in
             Task { @MainActor in self?.updateNowPlaying() }
@@ -635,8 +659,8 @@ final class Player: ObservableObject {
             return
         }
         if jamHook?.jamActive == true {
-            // the Jam moves on for everyone: ask the server, don't advance locally
-            jamHook?.jamNext(from: current?.id)
+            // the Jam moves on for everyone (normally already announced ~6 s ahead); never advance locally
+            jamHook?.jamTrackEnded(current?.id)
             return
         }
         if repeatMode == .one {
@@ -725,35 +749,314 @@ final class Player: ObservableObject {
         queue += SmartShuffle.order(recs, taste, history: played(until: queue.count - 1, lib)).map { $0.id }
     }
 
-    /* ---------------- Jam ---------------- */
+    /* ---------------- Jam sync (SocialStore drives it every 100 ms) ---------------- */
+    // In a Jam the player never moves on by itself: one song at a time, no crossfade, no repeat.
+    // Starts are scheduled on the host clock (preroll + setRate(_:time:atHostTime:)), drift is fixed
+    // with tiny speed changes (pitch kept), and the next song waits, primed, on the other AVPlayer.
 
-    /// Plays what the Jam plays (SocialStore passes the expected position); sends nothing back.
-    func jamApply(trackId: String?, queue upcoming: [String], position: Double, playing: Bool) {
-        jamApplying = true
-        defer { jamApplying = false }
-        guard let trackId else {
-            if isPlaying { pause() }
-            return
+    /// Jam control is on: AVPlayer doesn't wait to minimize stalling (needed for host-time starts).
+    private var jamSync = false
+    /// A scheduled start is being primed (seek + preroll).
+    private var jamStarting = false
+    private var jamSeeking = false
+    /// No drift judging before this (CACurrentMediaTime seconds): a start or seek is settling.
+    private var jamHoldUntil: CFTimeInterval = 0
+    /// Bumped to cancel a pending start.
+    private var jamToken = 0
+    /// The Jam's next song, buffered on the other player.
+    private var jamPreloaded: (id: String, item: AVPlayerItem)?
+    private var jamSwitchTask: Task<Void, Never>?
+    private var jamSwitchKey: String?
+    /// The pending gapless switch has its host-time start set on the other player.
+    private var jamSwitchArmed = false
+
+    /// A start or a seek is settling: don't judge drift now.
+    var jamBusy: Bool { jamStarting || jamSeeking || CACurrentMediaTime() < jamHoldUntil }
+    /// The song loaded on the active player (nil = none).
+    var jamLoadedId: String? { player.currentItem == nil ? nil : current?.id }
+    /// The song a pending gapless switch will start.
+    var jamSwitchingTo: String? { jamSwitchTask == nil ? nil : jamPreloaded?.id }
+    /// The active player's position in ms (nil while unknown).
+    var jamPositionMs: Double? {
+        let s = player.currentTime().seconds
+        return s.isFinite ? s * 1000 : nil
+    }
+    /// The active player's rate (0 = paused / stalled / ended).
+    var jamRate: Double { Double(player.rate) }
+    /// The active player is really playing (not paused, not buffering).
+    var jamRunning: Bool { player.timeControlStatus == .playing }
+    /// The loaded song's length in ms (the file's own once known).
+    var jamDurationMs: Double { duration * 1000 }
+
+    private func jamSyncOn() {
+        guard !jamSync else { return }
+        jamSync = true
+        finishFade()
+        for p in players { p.automaticallyWaitsToMinimizeStalling = false }
+    }
+
+    /// Host-clock time of a server time (ms), via the Jam clock sync.
+    private func jamHostTime(_ serverMs: Double) -> CMTime {
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let delta = (serverMs - (jamHook?.jamServerNowMs() ?? serverMs)) / 1000
+        return CMTimeAdd(now, CMTime(seconds: delta, preferredTimescale: 1_000_000_000))
+    }
+
+    private func secondsUntil(_ host: CMTime) -> Double {
+        CMTimeGetSeconds(CMTimeSubtract(host, CMClockGetTime(CMClockGetHostTimeClock())))
+    }
+
+    /// Cancels a scheduled start that is still being primed.
+    func jamCancelStart() {
+        jamToken &+= 1
+        if jamStarting { player.cancelPendingPrerolls() }
+        jamStarting = false
+        jamHoldUntil = 0
+    }
+
+    private func jamCancelSwitch() {
+        jamSwitchTask?.cancel()
+        jamSwitchTask = nil
+        jamSwitchKey = nil
+        let other = players[1 - active]
+        if let pre = jamPreloaded, other.currentItem === pre.item {
+            other.cancelPendingPrerolls()
+            // an armed host-time start must not fire
+            if other.rate != 0 { other.pause() }
         }
+        jamSwitchArmed = false
+    }
+
+    /// Jam paused (or no song): stop at once.
+    func jamHold() {
+        jamSyncOn()
+        jamCancelStart()
+        jamCancelSwitch()
+        if player.rate != 0 { player.pause() }
+        if isPlaying {
+            isPlaying = false
+            updateNowPlaying()
+        }
+    }
+
+    /// Loads the Jam's song paused at `atMs` (the preloaded one when it is that song: no wait).
+    /// Starting it is up to the sync loop (`jamStart`).
+    func jamLoad(_ t: Track, queue upcoming: [String], atMs: Double) {
+        jamSyncOn()
+        jamCancelStart()
+        jamCancelSwitch()
+        contextName = "Jam"
+        original = []
+        recommended = []
+        queue = [t.id] + Array(upcoming.prefix(500))
+        player.pause()
+        if let pre = jamPreloaded, pre.id == t.id, pre.item.status != .failed, players[1 - active].currentItem === pre.item {
+            let old = player
+            active = 1 - active
+            old.replaceCurrentItem(with: nil)
+            jamPreloaded = nil
+            player.pause()
+            player.volume = Float(volume)
+            jamAdopt(t, item: pre.item)
+            if abs((jamPositionMs ?? 0) - atMs) > 5 { jamSeek(atMs) }
+        } else {
+            load(0, autoplay: false, at: max(0, atMs) / 1000)
+            player.pause()
+        }
+        if isPlaying {
+            isPlaying = false
+            updateNowPlaying()
+        }
+    }
+
+    /// The Jam queue changed (same song).
+    func jamSetQueue(_ trackId: String, _ upcoming: [String]) {
         let want = [trackId] + Array(upcoming.prefix(500))
-        if current?.id != trackId || player.currentItem == nil {
-            contextName = "Jam"
-            original = []
-            recommended = []
-            queue = want
-            load(0, autoplay: playing, at: max(0, position))
-            if !playing {
-                player.pause()
-                isPlaying = false
-                updateNowPlaying()
-            }
-            return
-        }
         if queue != want { queue = want }
         if index != 0 { index = 0 }
-        let now = player.currentTime().seconds
-        if !loading, now.isFinite, abs(now - position) > 1.5 { seek(position) }
-        if playing && !isPlaying { play() } else if !playing && isPlaying { pause() }
+    }
+
+    /// Keeps the Jam's next song buffered on the other player, so the switch is instant.
+    func jamPreload(_ t: Track) {
+        jamSyncOn()
+        let other = players[1 - active]
+        if let pre = jamPreloaded, pre.id == t.id, pre.item.status != .failed, other.currentItem === pre.item { return }
+        guard jamSwitchTask == nil, fadingOut == nil, let item = makeItem(t) else { return }
+        other.pause()
+        other.volume = Float(volume)
+        other.replaceCurrentItem(with: item)
+        jamPreloaded = (id: t.id, item: item)
+    }
+
+    /// Starts the active player at song time `itemMs` exactly at server time `atServerMs`: precise seek,
+    /// preroll, then `setRate(1, time:, atHostTime:)`. The host time is worked out once the media is
+    /// primed. If priming fails or ends too late it just plays and the sync loop corrects the rest.
+    /// Returns false when the song isn't ready yet (the loop tries again).
+    @discardableResult
+    func jamStart(itemMs: Double, atServerMs: Double) -> Bool {
+        jamSyncOn()
+        let p = player
+        guard let item = p.currentItem, item.status == .readyToPlay, p.status == .readyToPlay else { return false }
+        jamCancelStart()
+        jamStarting = true
+        let token = jamToken
+        if p.rate != 0 { p.pause() }
+        let at = CMTime(seconds: max(0, itemMs) / 1000, preferredTimescale: 44100)
+        let go: () -> Void = { [weak self] in
+            p.preroll(atRate: 1) { ok in
+                Task { @MainActor in
+                    guard let self, token == self.jamToken, p === self.player, p.currentItem === item else { return }
+                    self.jamStarting = false
+                    p.automaticallyWaitsToMinimizeStalling = false
+                    let host = self.jamHostTime(atServerMs)
+                    let lead = self.secondsUntil(host)
+                    if ok && lead > 0.004 {
+                        p.setRate(1, time: at, atHostTime: host)
+                        self.jamHoldUntil = CACurrentMediaTime() + lead + 0.35
+                    } else {
+                        p.play()
+                        self.jamHoldUntil = CACurrentMediaTime() + 0.4
+                    }
+                    self.isPlaying = true
+                    self.updateNowPlaying()
+                }
+            }
+        }
+        let cur = p.currentTime().seconds
+        if cur.isFinite && abs(cur - at.seconds) < 0.002 {
+            go()
+        } else {
+            p.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
+                Task { @MainActor in
+                    guard let self, token == self.jamToken else { return }
+                    if done { go() } else { self.jamStarting = false }
+                }
+            }
+        }
+        position = at.seconds
+        return true
+    }
+
+    /// Hard correction: exact seek (while playing or paused), then a settle time before judging again.
+    func jamSeek(_ ms: Double) {
+        jamSyncOn()
+        guard player.currentItem != nil else { return }
+        jamSeeking = true
+        player.seek(to: CMTime(seconds: max(0, ms) / 1000, preferredTimescale: 44100), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.jamSeeking = false
+                self.jamHoldUntil = CACurrentMediaTime() + 0.4
+            }
+        }
+        position = max(0, ms) / 1000
+    }
+
+    /// Soft correction: a speed a few percent off 1 (only while playing).
+    func jamSetRate(_ r: Double) {
+        guard player.rate != 0 else { return }
+        let f = Float(r)
+        if abs(player.rate - f) > 0.0005 { player.rate = f }
+    }
+
+    /// Gapless switch at a future anchor: the old song plays on, the next one (preloaded on the other
+    /// player) is primed about a second ahead and starts at the anchor's host time; then the players
+    /// swap roles. `key` identifies the anchor (a new one reschedules).
+    func jamScheduleSwitch(_ t: Track, queue upcoming: [String], itemMs: Double, atServerMs: Double, key: String) {
+        if jamSwitchKey == key && jamSwitchTask != nil { return }
+        jamSyncOn()
+        jamCancelSwitch()
+        jamPreload(t)
+        guard let pre = jamPreloaded, pre.id == t.id else { return }
+        jamSwitchKey = key
+        let next = players[1 - active]
+        let item = pre.item
+        let at = CMTime(seconds: max(0, itemMs) / 1000, preferredTimescale: 44100)
+        jamSwitchTask = Task { @MainActor [weak self] in
+            var primed = false
+            while !Task.isCancelled {
+                guard let self else { return }
+                let lead = self.secondsUntil(self.jamHostTime(atServerMs))
+                if lead <= 0 { break }
+                if !primed, lead < 1.2, item.status == .readyToPlay, next.status == .readyToPlay {
+                    primed = true
+                    self.jamArm(next, item: item, at: at, atServerMs: atServerMs, key: key)
+                }
+                try? await Task.sleep(nanoseconds: UInt64(min(max(lead, 0.001), 0.05) * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled, self.jamSwitchKey == key else { return }
+            self.jamFinishSwitch(t, queue: upcoming, item: item, next: next)
+        }
+    }
+
+    private func jamArm(_ p: AVPlayer, item: AVPlayerItem, at: CMTime, atServerMs: Double, key: String) {
+        let go: () -> Void = { [weak self] in
+            p.preroll(atRate: 1) { ok in
+                Task { @MainActor in
+                    guard let self, ok, self.jamSwitchKey == key, p.currentItem === item, p !== self.player else { return }
+                    let host = self.jamHostTime(atServerMs)
+                    guard self.secondsUntil(host) > 0.004 else { return }
+                    p.automaticallyWaitsToMinimizeStalling = false
+                    p.setRate(1, time: at, atHostTime: host)
+                    self.jamSwitchArmed = true
+                }
+            }
+        }
+        let cur = p.currentTime().seconds
+        if cur.isFinite && abs(cur - at.seconds) < 0.002 {
+            go()
+        } else {
+            p.seek(to: at, toleranceBefore: .zero, toleranceAfter: .zero) { done in
+                Task { @MainActor in
+                    if done { go() }
+                }
+            }
+        }
+    }
+
+    /// The anchor time came: the next song is playing (or starts now if it wasn't primed in time);
+    /// the old player stops and the roles swap.
+    private func jamFinishSwitch(_ t: Track, queue upcoming: [String], item: AVPlayerItem, next: AVPlayer) {
+        jamSwitchTask = nil
+        jamSwitchKey = nil
+        guard next === players[1 - active], next.currentItem === item else { return }
+        if !jamSwitchArmed {
+            next.cancelPendingPrerolls()
+            next.automaticallyWaitsToMinimizeStalling = false
+            next.play()
+        }
+        jamSwitchArmed = false
+        let old = player
+        active = 1 - active
+        old.pause()
+        old.replaceCurrentItem(with: nil)
+        jamPreloaded = nil
+        player.volume = Float(volume)
+        queue = [t.id] + Array(upcoming.prefix(500))
+        isPlaying = true
+        if loading { loading = false }
+        jamAdopt(t, item: item)
+        jamHoldUntil = CACurrentMediaTime() + 0.4
+    }
+
+    /// Bookkeeping when a ready item becomes the playing song (no reload).
+    private func jamAdopt(_ t: Track, item: AVPlayerItem) {
+        finishListen()
+        index = 0
+        let d = item.duration.seconds
+        duration = d.isFinite && d > 0 ? d : t.duration
+        let p = item.currentTime().seconds
+        position = p.isFinite ? max(0, p) : 0
+        observeItem(item)
+        stuckChecks = 0
+        lastCheckPos = -1
+        changeCount &+= 1
+        listenTrack = t.id
+        listenStarted = Int64(Date().timeIntervalSince1970 * 1000)
+        listenedMs = 0
+        lastTick = nil
+        store?.notePlayed(t)
+        updateNowPlaying()
     }
 
     /// Left the Jam: keep playing the current song alone.
@@ -761,6 +1064,16 @@ final class Player: ObservableObject {
         jamLocked = false
         jamOn = false
         if contextName == "Jam" { contextName = "" }
+        if jamSync {
+            jamCancelStart()
+            jamCancelSwitch()
+            let other = players[1 - active]
+            if let pre = jamPreloaded, other.currentItem === pre.item { other.replaceCurrentItem(with: nil) }
+            jamPreloaded = nil
+            jamSync = false
+            if player.rate != 0 && player.rate != 1 { player.rate = 1 }
+            for p in players { p.automaticallyWaitsToMinimizeStalling = true }
+        }
         saveState()
     }
 
@@ -851,10 +1164,14 @@ final class Player: ObservableObject {
 protocol PlayerJamHook: AnyObject {
     var jamActive: Bool { get }
     var jamCanControl: Bool { get }
-    /// A controller played / paused / seeked here: send it to the Jam.
-    func jamLocalChange()
-    /// The song ended, or Next was pressed: ask the Jam for the next song.
+    /// A controller pressed play / pause / seek here: send it to the Jam (nil = unchanged).
+    func jamLocalChange(playing: Bool?, positionMs: Double?)
+    /// Next was pressed, or the song failed: ask the Jam for the next song now.
     func jamNext(from trackId: String?)
+    /// The local song really ended (the Jam was normally told ~6 s ahead; this is the fallback).
+    func jamTrackEnded(_ trackId: String?)
+    /// The server clock now (ms), from the Jam clock sync.
+    func jamServerNowMs() -> Double
     /// Picking songs: this one now, the rest becomes the Jam queue.
     func jamPick(_ ids: [String], start: Int)
     /// "Add to queue" / "Play next" go to the Jam queue (everyone may).

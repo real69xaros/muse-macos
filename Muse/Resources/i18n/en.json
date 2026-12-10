@@ -875,5 +875,7 @@
  "τραγούδια": "songs",
  "τραγούδια στη βιβλιοθήκη σου": "songs in your library",
  "• {} τραγούδια{}": "• {} songs{}",
- "…και {} ακόμα": "…and {} more"
+ "…και {} ακόμα": "…and {} more",
+ "Καθυστέρηση ήχου στο Jam": "Jam audio offset",
+ "Ανέβασέ το αν αυτή η συσκευή ακούγεται πίσω (Bluetooth)": "Turn up if this device sounds late (Bluetooth)"
 }

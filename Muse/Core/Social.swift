@@ -387,9 +387,15 @@ struct Jam: Decodable, Equatable {
     var version: Int64
     var serverMs: Int64
     var updatedMs: Int64
+    /// Server time (ms) when the timeline holds `anchorPositionMs`; often in the future (a scheduled
+    /// start). An older server sends neither: then the anchor is `positionMs` at `serverMs`.
+    var anchorMs: Int64
+    var anchorPositionMs: Int64
+    /// The server sent `anchorMs` (> 0): it understands `atMs` on /next (early, gapless reports).
+    var hasAnchor: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id, ended, adminId, everyoneControls, chatId, chatName, members, invited, isMember, canControl, trackId, positionMs, playing, queue, version, serverMs, updatedMs
+        case id, ended, adminId, everyoneControls, chatId, chatName, members, invited, isMember, canControl, trackId, positionMs, playing, queue, version, serverMs, updatedMs, anchorMs, anchorPositionMs
     }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -410,8 +416,21 @@ struct Jam: Decodable, Equatable {
         version = c.v(.version, 0)
         serverMs = c.v(.serverMs, 0)
         updatedMs = c.v(.updatedMs, 0)
+        let anchor: Int64? = c.opt(.anchorMs)
+        hasAnchor = (anchor ?? 0) > 0
+        anchorMs = hasAnchor ? (anchor ?? serverMs) : serverMs
+        anchorPositionMs = c.opt(.anchorPositionMs) ?? positionMs
+    }
+    /// Song position (ms) the Jam's timeline holds at server time `t` (negative = not started yet).
+    func target(at t: Double) -> Double {
+        playing ? Double(anchorPositionMs) + (t - Double(anchorMs)) : Double(anchorPositionMs)
     }
     func isAdmin(_ userId: String) -> Bool { adminId == userId }
+}
+
+/// GET /time
+struct ServerTime: Decodable {
+    var t: Double
 }
 
 struct Collaborators: Decodable {
@@ -521,6 +540,13 @@ extension API {
     /// A request whose answer we don't need (204 etc.).
     func sdo(_ method: String, _ path: String, _ body: [String: Any]? = nil) async throws {
         _ = try await call(method, path, json: body)
+    }
+
+    /// GET /time: the server clock in ms (float, µs precision) for the Jam clock sync. No auth needed.
+    func time() async throws -> Double {
+        let (_, data, _) = try await call("GET", "/time")
+        let r: ServerTime = try Self.socialDecode(data)
+        return r.t
     }
 
     /// Long poll (pulse, jam): the server waits up to `wait` seconds, so the timeout is longer than usual.

@@ -687,6 +687,20 @@ struct JamSheet: View {
                 }
             }
 
+            Section(tr("Καθυστέρηση ήχου στο Jam")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Slider(value: $social.jamOffsetMs, in: -500...500, step: 10)
+                        Text("\(Int(social.jamOffsetMs.rounded())) ms").foregroundColor(Theme.muted).monospacedDigit()
+                            .frame(width: 64, alignment: .trailing)
+                    }
+                    Text(tr("Ανέβασέ το αν αυτή η συσκευή ακούγεται πίσω (Bluetooth)")).font(.caption).foregroundColor(Theme.muted)
+                    if !social.jamSyncInfo.isEmpty {
+                        Text(social.jamSyncInfo).font(.caption2).foregroundColor(Theme.muted).monospacedDigit()
+                    }
+                }
+            }
+
             let queue = j.queue.compactMap { store.library.byId[$0] }
             if !queue.isEmpty {
                 Section(tr("Ουρά του Jam")) {

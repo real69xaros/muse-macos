@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import QuartzCore
 import SwiftUI
 
 /// Friends, messages, groups, Jams and collaborative playlists (docs/SOCIAL_API.md).
@@ -31,22 +32,51 @@ final class SocialStore: ObservableObject, PlayerJamHook {
     @Published var sendItem: ShareItem?
     /// The Jam sheet / popover.
     @Published var showJam = false
+    /// "Jam audio offset" (ms, saved per device): positive = this device plays earlier (Bluetooth).
+    @Published var jamOffsetMs: Double = UserDefaults.standard.double(forKey: "jamAudioOffsetMs") {
+        didSet { UserDefaults.standard.set(jamOffsetMs, forKey: "jamAudioOffsetMs") }
+    }
+    /// Debug line in the Jam settings: "sync ±N ms · rtt M ms".
+    @Published private(set) var jamSyncInfo = ""
     /// The chat on screen: its new messages are marked read at once.
     var openChat: String?
 
     private var pulseTask: Task<Void, Never>?
     private var jamTask: Task<Void, Never>?
-    private var driftTask: Task<Void, Never>?
+    private var syncTask: Task<Void, Never>?
+    private var clockTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var presenceTask: Task<Void, Never>?
     private var playbackTask: Task<Void, Never>?
     private var phaseSub: AnyCancellable?
     private var seq: Int64?
-    private var jamReceived = Date()
     private var localChangeAt = Date.distantPast
     private var jamStartedAt = Date.distantPast
     private var missingToast: String?
     private var lastPresence: (track: String?, playing: Bool, pos: Int64, at: Date)?
+    // Jam clock: server time = mono + offset; offset from the /time sample with the smallest round trip
+    private var clockSamples: [(rtt: Double, offset: Double)] = []
+    private var clockOffset: Double?
+    /// Until the first /time sample: serverMs of the Jam JSON minus mono at receipt.
+    private var roughOffset: Double?
+    private var bestRtt: Double?
+    // Jam sync loop
+    /// The Jam's song before the current one (it may still be ending here: gapless switch).
+    private var prevTrackId: String?
+    /// The anchor the pending start / seek was made for.
+    private var startKey: String?
+    private var correcting = false
+    /// How late hard seeks land (ms, learned).
+    private var seekLatencyMs: Double = 0
+    private var measureSeek = false
+    private var earlyNextFor: String?
+    private var realEnd: (id: String, at: Double)?
+    private var realEndSentFor: String?
+    /// A pause made here is on its way: an older "playing" state must not restart the player.
+    private var localPauseUntil = Date.distantPast
+    private var pendingPlaying: Bool?
+    private var pendingPosMs: Double?
+    private var syncInfoAt: Double = 0
 
     var myId: String { store?.user?.id ?? "" }
     var badge: Int { unread + invitesCount }
@@ -84,10 +114,11 @@ final class SocialStore: ObservableObject, PlayerJamHook {
     }
 
     func stop() {
-        for t in [pulseTask, jamTask, driftTask, heartbeatTask, presenceTask, playbackTask] { t?.cancel() }
+        for t in [pulseTask, jamTask, syncTask, clockTask, heartbeatTask, presenceTask, playbackTask] { t?.cancel() }
         pulseTask = nil
         jamTask = nil
-        driftTask = nil
+        syncTask = nil
+        clockTask = nil
         heartbeatTask = nil
         seq = nil
         lastPresence = nil
@@ -517,17 +548,22 @@ final class SocialStore: ObservableObject, PlayerJamHook {
             return
         }
         let isNew = jam?.id != j.id
+        if isNew {
+            resetSync()
+        } else if j.trackId != jam?.trackId {
+            prevTrackId = jam?.trackId
+        }
         if jam != j { jam = j }
-        jamReceived = Date()
+        if clockOffset == nil { roughOffset = Double(j.serverMs) - Self.mono() }
         if player?.jamLocked != !j.canControl { player?.jamLocked = !j.canControl }
         if player?.jamOn != true { player?.jamOn = true }
         if isNew {
             jamStartedAt = Date()
             startJamLoop(j.id)
         }
-        // a change made here is on its way: don't let an older state undo it
+        // a change made here is on its way: don't let an older state undo it (the loop runs anyway)
         if poll && Date().timeIntervalSince(localChangeAt) < 1.5 { return }
-        drive()
+        syncTick()
     }
 
     private func startJamLoop(_ id: String) {
@@ -549,55 +585,254 @@ final class SocialStore: ObservableObject, PlayerJamHook {
                 }
             }
         }
-        // drift check between updates (sync rule 2)
-        driftTask?.cancel()
-        driftTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+        // clock sync: 8 pings in a row, then one every 10 s
+        clockTask?.cancel()
+        clockTask = Task { [weak self] in
+            for _ in 0..<8 {
                 guard let self, !Task.isCancelled, self.jam?.id == id else { return }
-                if Date().timeIntervalSince(self.localChangeAt) > 2 { self.drive() }
+                await self.ping()
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self, !Task.isCancelled, self.jam?.id == id else { return }
+                await self.ping()
+            }
+        }
+        // the sync loop: cheap, every 100 ms
+        syncTask?.cancel()
+        syncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let self, !Task.isCancelled, self.jam?.id == id else { return }
+                self.syncTick()
             }
         }
     }
 
-    /// Where the Jam is now (sync rule 1).
-    private func expectedPosition() -> Double {
-        guard let j = jam else { return 0 }
-        var ms = Double(j.positionMs)
-        if j.playing { ms += Date().timeIntervalSince(jamReceived) * 1000 }
-        return max(0, ms / 1000)
+    private func resetSync() {
+        clockSamples = []
+        clockOffset = nil
+        roughOffset = nil
+        bestRtt = nil
+        prevTrackId = nil
+        startKey = nil
+        correcting = false
+        seekLatencyMs = 0
+        measureSeek = false
+        earlyNextFor = nil
+        realEnd = nil
+        realEndSentFor = nil
+        localPauseUntil = .distantPast
+        pendingPlaying = nil
+        pendingPosMs = nil
+        jamSyncInfo = ""
     }
 
-    /// Makes the player match the Jam (sync rule 2).
-    private func drive() {
+    /* ---- Jam clock ---- */
+
+    /// Monotonic ms clock (same base as the host clock AVPlayer schedules on).
+    private static func mono() -> Double { CACurrentMediaTime() * 1000 }
+
+    /// The server clock now (ms).
+    func jamServerNowMs() -> Double { Self.mono() + (clockOffset ?? roughOffset ?? 0) }
+
+    /// One GET /time sample; the offset is the one with the smallest round trip of the last 16.
+    private func ping() async {
+        let t0 = Self.mono()
+        guard let t = try? await api.time() else { return }
+        let t1 = Self.mono()
+        let rtt = t1 - t0
+        guard rtt >= 0, rtt <= 2000 else { return }
+        clockSamples.append((rtt: rtt, offset: t - (t0 + t1) / 2))
+        if clockSamples.count > 16 { clockSamples.removeFirst(clockSamples.count - 16) }
+        if let best = clockSamples.min(by: { $0.rtt < $1.rtt }) {
+            clockOffset = best.offset
+            bestRtt = best.rtt
+        }
+    }
+
+    /* ---- Jam sync loop ---- */
+
+    /// Makes the player follow the Jam's timeline: every 100 ms and right after each new state.
+    /// Everything is scheduled on the server clock, so every device moves at the same instant.
+    private func syncTick() {
         guard let j = jam, let player else { return }
         guard let tid = j.trackId else {
-            player.jamApply(trackId: nil, queue: j.queue, position: 0, playing: false)
+            player.jamHold()
             return
         }
-        guard let t = store?.library.byId[tid] else {
+        guard let lib = store?.library, let t = lib.byId[tid] else {
             if missingToast != tid {
                 missingToast = tid
                 store?.showToast(tr("Το τραγούδι του Jam δεν είναι στη βιβλιοθήκη σου"))
             }
             return
         }
-        var pos = expectedPosition()
-        if t.duration > 0 && pos > t.duration - 1 {
-            // the song is ending: the next state comes with /next
-            if player.current?.id == tid { return }
-            pos = max(0, t.duration - 2)
+        let queue = j.queue.filter { lib.byId[$0] != nil }
+        let now = jamServerNowMs()
+        let off = jamOffsetMs
+        let target = j.target(at: now)
+        let want = target + off
+        let loaded = player.jamLoadedId == tid
+        let durMs = loaded && player.jamDurationMs > 0 ? player.jamDurationMs : t.duration * 1000
+        // where the anchor starts this device (song time, server time), the user offset included
+        let anchorT = max(0, Double(j.anchorPositionMs) + off)
+        let anchorS = Double(j.anchorMs) + anchorT - Double(j.anchorPositionMs) - off
+
+        // song end, ~6 s ahead: tell the server when it ends, so the next song starts gapless.
+        // Only a new server (anchorMs) understands atMs; an old one would skip early.
+        if j.hasAnchor, j.playing, durMs > 0, durMs - target <= 6000, earlyNextFor != tid {
+            earlyNextFor = tid
+            postNext(j.id, from: tid, atMs: Double(j.anchorMs) + durMs - Double(j.anchorPositionMs))
         }
-        player.jamApply(trackId: tid, queue: j.queue.filter { store?.library.byId[$0] != nil }, position: pos, playing: j.playing)
+        // fallback: the song really ended here and the Jam still shows it 1.5 s later
+        if let e = realEnd {
+            if e.id != tid {
+                realEnd = nil
+            } else if Self.mono() - e.at >= 1500 && realEndSentFor != tid {
+                realEndSentFor = tid
+                postNext(j.id, from: tid, atMs: nil)
+            }
+        }
+
+        // a different song
+        if !loaded {
+            // a gapless switch to it is set: it fires at its anchor
+            if player.jamSwitchingTo == tid { return }
+            if j.playing, anchorS > now + 30, let prev = prevTrackId, player.jamLoadedId == prev, player.jamRate != 0 {
+                // the previous song is ending here: let it play, start the new one exactly at the anchor
+                player.jamScheduleSwitch(t, queue: queue, itemMs: anchorT, atServerMs: anchorS, key: "\(tid)|\(j.anchorMs)|\(j.anchorPositionMs)|\(Int(off))")
+                return
+            }
+            correcting = false
+            startKey = nil
+            player.jamLoad(t, queue: queue, atMs: j.playing ? max(0, want) : Double(j.anchorPositionMs))
+            return
+        }
+
+        player.jamSetQueue(tid, queue)
+        if let n = queue.first, n != tid, let nt = lib.byId[n] { player.jamPreload(nt) }
+
+        // the Jam is paused
+        if !j.playing {
+            player.jamHold()
+            startKey = nil
+            correcting = false
+            if !player.jamBusy, let pos = player.jamPositionMs, abs(pos - Double(j.anchorPositionMs)) > 300 {
+                player.jamSeek(Double(j.anchorPositionMs))
+            }
+            report(nil)
+            return
+        }
+        if Date() < localPauseUntil { return }
+
+        let key = "\(tid)|\(j.anchorMs)|\(j.anchorPositionMs)"
+        if player.jamBusy {
+            // settling: wait, unless the anchor moved meanwhile
+            if startKey == nil || startKey == key { return }
+            player.jamCancelStart()
+            if player.jamBusy { return }
+        }
+        guard let local = player.jamPositionMs else { return }
+        if player.jamRate == 0 {
+            // paused / not started / ended here while the Jam plays: a precisely scheduled start
+            if durMs <= 0 || want < durMs - 300 { scheduleStart(j, key: key, now: now, anchorT: anchorT, anchorS: anchorS, durMs: durMs) }
+            report(nil)
+            return
+        }
+        // buffering
+        guard player.jamRunning else { return }
+        let err = local - want
+        if abs(err) > 250 {
+            correcting = false
+            player.jamSetRate(1)
+            if anchorS > now + 150 {
+                // a scheduled start (seek / resume / new song) is still ahead: wait for it, paused
+                player.jamHold()
+                scheduleStart(j, key: key, now: now, anchorT: anchorT, anchorS: anchorS, durMs: durMs)
+            } else if durMs <= 0 || want < durMs - 300 {
+                startKey = key
+                measureSeek = true
+                player.jamSeek(want + seekLatencyMs)
+            }
+            report(err)
+            return
+        }
+        if measureSeek {
+            // seeks that land late (err < 0) lead the next one by more
+            measureSeek = false
+            seekLatencyMs = min(500, max(0, seekLatencyMs - 0.5 * err))
+        }
+        // speed correction (pitch kept): behind = faster; back to 1 only once within 5 ms
+        if abs(err) > 12 { correcting = true }
+        if abs(err) <= 5 { correcting = false }
+        player.jamSetRate(correcting ? 1 - min(0.04, max(-0.04, err / 2000)) : 1)
+        report(err)
+    }
+
+    /// Starts the paused player at the anchor (scheduled ahead), or, when that moment has passed
+    /// (joining mid-song, after a stall), at a point half a second ahead.
+    private func scheduleStart(_ j: Jam, key: String, now: Double, anchorT: Double, anchorS: Double, durMs: Double) {
+        guard let player else { return }
+        var itemMs = anchorT
+        var at = anchorS
+        if at < now + 300 {
+            at = now + 500
+            itemMs = max(0, j.target(at: at) + jamOffsetMs)
+        }
+        if durMs > 0 && itemMs >= durMs - 300 { return }
+        correcting = false
+        if player.jamStart(itemMs: itemMs, atServerMs: at) { startKey = key }
+    }
+
+    /// The debug line, at most once a second.
+    private func report(_ err: Double?) {
+        let m = Self.mono()
+        guard m - syncInfoAt >= 1000 else { return }
+        syncInfoAt = m
+        let e = err.map { "±\(Int(abs($0).rounded())) ms" } ?? "–"
+        let r = bestRtt.map { "\(Int($0.rounded())) ms" } ?? "–"
+        let line = "sync \(e) · rtt \(r)"
+        if line != jamSyncInfo { jamSyncInfo = line }
+    }
+
+    /// POST /jams/:id/next. `atMs` = server time the song ends (early report, gapless next song);
+    /// nil = it really ended / Next.
+    private func postNext(_ id: String, from tid: String, atMs: Double?) {
+        var body: [String: Any] = ["fromTrackId": tid]
+        if let atMs { body["atMs"] = Int64(atMs.rounded()) }
+        Task {
+            do {
+                let n: Jam = try await api.ssend("POST", "/jams/\(enc(id))/next", body)
+                apply(n)
+            } catch {
+                if atMs == nil {
+                    fail(error)
+                } else {
+                    // the early report failed: try again in a moment
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    if earlyNextFor == tid { earlyNextFor = nil }
+                }
+            }
+        }
+    }
+
+    /// The local song ended: the sync loop reports it if the Jam hasn't moved on 1.5 s later.
+    func jamTrackEnded(_ trackId: String?) {
+        guard jam != nil, let trackId else { return }
+        if realEnd?.id != trackId { realEnd = (id: trackId, at: Self.mono()) }
     }
 
     /// Leave the Jam / it ended: back to listening alone (the current song keeps playing).
     private func endLocal(_ message: String?) {
         jamTask?.cancel()
-        driftTask?.cancel()
+        syncTask?.cancel()
+        clockTask?.cancel()
         playbackTask?.cancel()
         jamTask = nil
-        driftTask = nil
+        syncTask = nil
+        clockTask = nil
+        jamSyncInfo = ""
         let was = jam != nil
         jam = nil
         showJam = false
@@ -605,15 +840,29 @@ final class SocialStore: ObservableObject, PlayerJamHook {
         if was, let message { store?.showToast(message) }
     }
 
-    func jamLocalChange() {
-        guard let id = jam?.id else { return }
+    /// Play / pause / seek by a controller here: sent to the server (300 ms debounce). Playback waits
+    /// for the server's anchor, so everyone moves together; only a pause is applied here at once.
+    func jamLocalChange(playing: Bool?, positionMs: Double?) {
+        guard let j = jam else { return }
+        let id = j.id
         localChangeAt = Date()
+        if let playing {
+            pendingPlaying = playing
+            localPauseUntil = playing ? .distantPast : Date().addingTimeInterval(3)
+            // a pause holds where the Jam is now
+            if !playing && pendingPosMs == nil { pendingPosMs = max(0, j.target(at: jamServerNowMs())) }
+        }
+        if let positionMs { pendingPosMs = positionMs }
         playbackTask?.cancel()
         playbackTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self, !Task.isCancelled, let p = self.player else { return }
-            var body: [String: Any] = ["positionMs": Int64(max(0, p.position) * 1000), "playing": p.isPlaying]
-            if let t = p.current?.id { body["trackId"] = t }
+            guard let self, !Task.isCancelled, let j = self.jam, j.id == id else { return }
+            let playing = self.pendingPlaying ?? j.playing
+            let pos = self.pendingPosMs ?? max(0, j.target(at: self.jamServerNowMs()))
+            self.pendingPlaying = nil
+            self.pendingPosMs = nil
+            var body: [String: Any] = ["positionMs": Int64(max(0, pos).rounded()), "playing": playing]
+            if let t = j.trackId ?? self.player?.current?.id { body["trackId"] = t }
             await self.putPlayback(id, body)
         }
     }
@@ -622,8 +871,10 @@ final class SocialStore: ObservableObject, PlayerJamHook {
         do {
             let n: Jam = try await api.ssend("PUT", "/jams/\(enc(id))/playback", body)
             localChangeAt = .distantPast
+            localPauseUntil = .distantPast
             apply(n)
         } catch {
+            localPauseUntil = .distantPast
             fail(error)
         }
     }
@@ -645,7 +896,7 @@ final class SocialStore: ObservableObject, PlayerJamHook {
         guard let id = jam?.id, ids.indices.contains(start) else { return }
         let rest = Array(ids.dropFirst(start + 1).prefix(300))
         localChangeAt = Date()
-        player?.jamApply(trackId: ids[start], queue: rest, position: 0, playing: true)
+        // no local start: the server's anchor starts the song on every device together
         Task { await putPlayback(id, ["trackId": ids[start], "positionMs": 0, "playing": true, "queue": rest]) }
     }
 
