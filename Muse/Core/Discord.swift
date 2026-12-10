@@ -41,7 +41,8 @@ final class DiscordPresence {
     static let shared = DiscordPresence()
 
     /// Same Discord application as the PC, Android and iPhone apps (covers, logo, links).
-    static let appID = "1571317353952841880"
+    nonisolated static let appID = "1571317353952841880"
+    nonisolated static let appIDNumber: UInt64 = 1571317353952841880
     private static let logo = "https://api.usemuse.space/app/logo.png?v=2"
 
     private let queue = DispatchQueue(label: "space.usemuse.muse.discord")
@@ -116,7 +117,7 @@ final class DiscordPresence {
             pipe = p
         }
         guard let p = pipe else { return }
-        let activity = np.map(DiscordPresence.activityJSON) ?? NSNull()
+        let activity: Any = np.map { DiscordPresence.activityJSON($0) as Any } ?? NSNull()
         let msg: [String: Any] = ["cmd": "SET_ACTIVITY", "args": ["pid": ProcessInfo.processInfo.processIdentifier, "activity": activity], "nonce": UUID().uuidString]
         let ok = DiscordPresence.send(msg, to: p) && DiscordPresence.read(p) != nil
         if ok {
@@ -175,27 +176,27 @@ final class DiscordPresence {
         var a: [String: Any] = [
             "type": 2,                // Listening to
             "status_display_type": 2, // song title in the member list
-            "details": fit(np.title),
-            "state": fit(np.paused ? "⏸ \(np.artist)" : np.artist),
-            "assets": ["large_text": fit(np.album.isEmpty ? np.title : np.album)],
+            "details": DiscordNowPlaying.fit(np.title),
+            "state": DiscordNowPlaying.fit(np.paused ? "⏸ \(np.artist)" : np.artist),
+            "assets": ["large_text": DiscordNowPlaying.fit(np.album.isEmpty ? np.title : np.album)],
             "instance": false,
             "name": "Muse",
         ]
         var assets = a["assets"] as! [String: Any]
-        if let c = okURL(np.coverURL) {
+        if let c = DiscordNowPlaying.okURL(np.coverURL) {
             assets["large_image"] = c
-        } else if let l = okURL(np.logoURL) {
+        } else if let l = DiscordNowPlaying.okURL(np.logoURL) {
             assets["large_image"] = l
         }
-        if let l = okURL(np.logoURL) {
+        if let l = DiscordNowPlaying.okURL(np.logoURL) {
             assets["small_image"] = l
             assets["small_text"] = np.paused ? "Muse (paused)" : "Muse"
         }
-        if let u = okURL(np.songURL) {
+        if let u = DiscordNowPlaying.okURL(np.songURL) {
             a["details_url"] = u
             assets["large_url"] = u
         }
-        if let u = okURL(np.artistURL) {
+        if let u = DiscordNowPlaying.okURL(np.artistURL) {
             a["state_url"] = u
         }
         a["assets"] = assets

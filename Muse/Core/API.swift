@@ -256,7 +256,7 @@ final class API {
     func discordToken() async -> (appId: UInt64, token: String)? {
         let o = await getAny("/me/discord/token")
         guard let tok = o["accessToken"] as? String, !tok.isEmpty else { return nil }
-        let app = (o["appId"] as? NSNumber)?.uint64Value ?? (o["appId"] as? String).flatMap { UInt64($0) } ?? DiscordPresence.appID
+        let app = (o["appId"] as? NSNumber)?.uint64Value ?? (o["appId"] as? String).flatMap { UInt64($0) } ?? DiscordPresence.appIDNumber
         return (app, tok)
     }
     /* ---- Prentzas ID linked as an extra sign-in method ---- */

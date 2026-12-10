@@ -62,8 +62,8 @@ final class Store: ObservableObject {
         discordTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if let (_, tok) = await self.api.discordToken() {
-                    DiscordStatus.setToken(appId: DiscordPresence.appID, token: tok)
+                if let t = await self.api.discordToken() {
+                    DiscordStatus.setToken(appId: t.appId, token: t.token)
                     self.player?.refreshDiscord()
                 } else {
                     // not linked (or revoked on Discord's side): the app's local socket still works
