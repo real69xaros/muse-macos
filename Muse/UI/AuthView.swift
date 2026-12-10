@@ -60,9 +60,9 @@ struct AuthView: View {
                     Rectangle().fill(Color.white.opacity(0.15)).frame(height: 1)
                 }
 
+                oauthAssetButton("Prentzas ID", provider: "prentzas", asset: "PrentzasID")
                 oauthButton("Google", provider: "google", systemImage: "g.circle.fill")
                 oauthButton("Discord", provider: "discord", systemImage: "gamecontroller.fill")
-                oauthAssetButton("Prentzas ID", provider: "prentzas", asset: "PrentzasID")
 
                 if waitingBrowser {
                     VStack(spacing: 8) {
