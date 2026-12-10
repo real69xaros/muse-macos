@@ -273,6 +273,42 @@ struct ChartArt: View {
     }
 }
 
+/// Split cover from the two Blend users' profile pictures.
+struct BlendArt: View {
+    let users: [BlendUser]
+    var size: CGFloat
+    var corner: CGFloat = 6
+
+    var body: some View {
+        let a = users.first
+        let b = users.dropFirst().first
+        HStack(spacing: 2) {
+            blendHalf(a, seed: (a?.id).flatMap { $0.isEmpty ? nil : $0 } ?? "a")
+            blendHalf(b, seed: (b?.id).flatMap { $0.isEmpty ? nil : $0 } ?? "b")
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: max(4, corner), style: .continuous))
+    }
+
+    @ViewBuilder
+    private func blendHalf(_ u: BlendUser?, seed: String) -> some View {
+        ZStack {
+            LinearGradient(colors: [seedColor(seed), seedColor(seed + "x")], startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let name = u?.name, !name.isEmpty {
+                Text(initials(name)).font(.system(size: size * 0.18, weight: .bold)).foregroundColor(.white)
+            }
+            if let path = u?.avatarUrl, !path.isEmpty {
+                Cover(path: path, seed: seed, size: size, corner: 0)
+                    .frame(width: size, height: size)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .clipped()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+}
+
 struct PlaylistArt: View {
     @EnvironmentObject var store: Store
     let p: Playlist
@@ -280,7 +316,9 @@ struct PlaylistArt: View {
     var corner: CGFloat = 6
 
     var body: some View {
-        if p.muse && !p.blend {
+        if p.blend {
+            BlendArt(users: p.users, size: size, corner: corner)
+        } else if p.muse {
             ChartArt(p: p, size: size)
         } else {
             Cover(path: store.playlistCover(p), seed: p.id, size: size, corner: corner)

@@ -323,7 +323,7 @@ struct PlaylistView: View {
                     playing ? player.pause() : player.play(ids: ids, start: player.shuffle == .off ? 0 : nil, context: ctx)
                 }) {
                     if !p.blend { DownloadButton(key: "pl:" + p.id) }
-                    if !own && !p.blend {
+                    if p.blend || !own {
                         IconButton(systemImage: store.isSaved(p.id) ? "checkmark.circle.fill" : "plus.circle",
                                    help: store.isSaved(p.id) ? tr("Αφαίρεση από τη βιβλιοθήκη σου") : tr("Αποθήκευση στη βιβλιοθήκη σου"),
                                    on: store.isSaved(p.id)) { store.toggleSave(p) }

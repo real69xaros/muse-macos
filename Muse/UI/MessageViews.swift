@@ -525,7 +525,9 @@ struct MessageRow: View {
     @ViewBuilder
     private func bubble(_ m: Message, mine: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        VStack(alignment: .leading, spacing: 6) {
+        // Short text hugs; long text wraps up to the cap (no fixed bubble width).
+        let maxBubble: CGFloat = 420
+        let body = VStack(alignment: .trailing, spacing: 4) {
             if m.kind == "deleted" {
                 Label(tr("Το μήνυμα διαγράφηκε"), systemImage: "nosign").font(.callout.italic()).foregroundColor(.white.opacity(0.6))
             } else if m.isCard {
@@ -535,18 +537,19 @@ struct MessageRow: View {
                 .buttonStyle(.plain)
             }
             if let t = m.text, !t.isEmpty, m.kind != "deleted" {
-                Text(t).font(.body).foregroundColor(.white).textSelection(.enabled)
+                ViewThatFits(in: .horizontal) {
+                    Text(t).font(.body).foregroundColor(.white).textSelection(.enabled).fixedSize()
+                    Text(t).font(.body).foregroundColor(.white).multilineTextAlignment(.leading).textSelection(.enabled)
+                        .frame(maxWidth: maxBubble, alignment: .leading)
+                }
             }
             Text(chatTime(m.createdAt)).font(.caption2).foregroundColor(.white.opacity(0.55))
-                .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .frame(maxWidth: 420, alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
         .background(shape.fill(mine ? AnyShapeStyle(Theme.gradient) : AnyShapeStyle(Theme.card2)))
         .contentShape(shape)
-        .contextMenu {
+        body.contextMenu {
             if let t = m.text, !t.isEmpty, m.kind != "deleted" {
                 Button {
                     NSPasteboard.general.clearContents()
