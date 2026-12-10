@@ -32,6 +32,8 @@ final class Store: ObservableObject {
     @Published var dataSaver = UserDefaults.standard.bool(forKey: "data_saver") {
         didSet { API.shared.dataSaver = dataSaver }
     }
+    /// Radio (continuous play): ON by default ? the music never stops, similar songs keep coming.
+    @Published var radio = UserDefaults.standard.object(forKey: "radio") as? Bool ?? true
 
     /// Discord account linked for status: nil = unknown, "" = not linked, else the Discord username ("-" if none).
     @Published var discordLinked: String? = nil
@@ -54,14 +56,18 @@ final class Store: ObservableObject {
         if on && discordStatusOn { startDiscordToken() }
     }
 
-    /// Token for the SDK, asked again every 12 h (the server refreshes it with Discord).
+    /// Token for the status, refreshed every 12 h (the server refreshes it with Discord).
     func startDiscordToken() {
         discordTask?.cancel()
         discordTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if let (app, tok) = try? await self.api.discordToken() {
-                    DiscordStatus.setToken(appId: app, token: tok)
+                if let (_, tok) = await self.api.discordToken() {
+                    DiscordStatus.setToken(appId: DiscordPresence.appID, token: tok)
+                    self.player?.refreshDiscord()
+                } else {
+                    // not linked (or revoked on Discord's side): the app's local socket still works
+                    DiscordStatus.clearToken()
                     self.player?.refreshDiscord()
                 }
                 try? await Task.sleep(nanoseconds: 12 * 3600 * 1_000_000_000)
@@ -78,6 +84,7 @@ final class Store: ObservableObject {
             discordTask?.cancel()
             DiscordStatus.clear()
         }
+        pushPrefs()
     }
 
     /// "Link Discord account": the browser opens, then we wait for the answer (up to 5 minutes).
@@ -152,6 +159,15 @@ final class Store: ObservableObject {
         dataSaver = on
         defaults.set(on, forKey: "data_saver")
         showToast(on ? tr("Εξοικονόμηση δεδομένων: ενεργή. Τα τραγούδια παίζουν σε 128 kbps (από το επόμενο τραγούδι)") : tr("Εξοικονόμηση δεδομένων: ανενεργή. Τα τραγούδια παίζουν στην αρχική ποιότητα"))
+        pushPrefs()
+    }
+
+    /// Radio: the user's choice, synced to the account so every device follows it (default ON).
+    func setRadio(_ on: Bool) {
+        radio = on
+        defaults.set(on, forKey: "radio")
+        showToast(on ? tr("Ραδιόφωνο: ενεργό. Όταν τελειώσει η ουρά, συνεχίζει με παρόμοια τραγούδια") : tr("Ραδιόφωνο: ανενεργό. Η μουσική σταματάει όταν τελειώσει η ουρά"))
+        pushPrefs()
     }
 
     func setOfflineForced(_ on: Bool) {
@@ -251,6 +267,8 @@ final class Store: ObservableObject {
         Downloads.shared.signedIn(auth.user.id)
         phase = .signedIn
         await loadLibrary()
+        // Linked Discord token/status: refresh on sign-in (Settings also refreshes; startDiscordToken cancels any prior loop).
+        await refreshDiscordLink()
     }
 
     func logout() {
@@ -299,6 +317,8 @@ final class Store: ObservableObject {
             startSync()
             await flushListens()
             await checkUpdate()
+            // Cold start / library reload: same as Android — refresh Discord link once if still unknown.
+            if discordLinked == nil { await refreshDiscordLink() }
         } catch {
             if error.isUnauthorized {
                 signOutLocal()
@@ -317,13 +337,32 @@ final class Store: ObservableObject {
         followed = st.followedArtists
         saved = st.savedPlaylists
         avatarUrl = st.avatarUrl
-        // language + theme follow the account (changed on another device → changes here)
+        // Account prefs follow every device (lang/theme/playback). Local UserDefaults is only a cache.
         if let l = st.prefs?.lang, L10n.languages.contains(where: { $0.code == l }), l != L10n.lang {
             setLanguage(l, push: false)
         }
         if let t = st.prefs?.theme, t != theme {
             setTheme(t, push: false)
         }
+        if let on = st.prefs?.dataSaver, on != dataSaver {
+            dataSaver = on
+            defaults.set(on, forKey: "data_saver")
+        }
+        if let on = st.prefs?.radio, on != radio {
+            radio = on
+            defaults.set(on, forKey: "radio")
+        }
+        if let on = st.prefs?.discordRpc, on != discordStatusOn {
+            discordStatusOn = on
+            defaults.set(on, forKey: "discord_status")
+            if on {
+                if let l = discordLinked, !l.isEmpty { startDiscordToken() }
+            } else {
+                discordTask?.cancel()
+                DiscordStatus.clear()
+            }
+        }
+        player?.applyAccountPrefs(shuffle: st.prefs?.shuffle, repeatMode: st.prefs?.repeatMode, crossfade: st.prefs?.crossfade)
     }
 
     /// Polls /me/state every 20 s (cheap: 304 when nothing changed).
@@ -457,7 +496,7 @@ final class Store: ObservableObject {
         let on = !isLiked(id)
         let before = liked
         if on { liked.insert(id, at: 0) } else { liked.removeAll { $0 == id } }
-        showToast(on ? tr("Προστέθηκε στα Αγαπημένα τραγούδια") : tr("Αφαιρέθηκε από τα Αγαπημένα τραγούδια"))
+        showToast(on ? tr("Προστέθηκε στη βιβλιοθήκη σου") : tr("Αφαιρέθηκε από τα Αγαπημένα τραγούδια"))
         remote({ self.liked = before }) { try await self.api.setLike(id, on) }
     }
 
@@ -531,6 +570,76 @@ final class Store: ObservableObject {
         let n = name.trimmingCharacters(in: .whitespaces)
         guard !n.isEmpty else { return }
         update(id) { $0.name = n }
+    }
+
+    /// Description under the title ("" removes it). Saved with the whole playlist, like the rename.
+    func setPlaylistDescription(_ id: String, _ text: String) {
+        // same limit as the server: 500 characters
+        let d = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))
+        update(id) { $0.desc = d }
+        showToast(d.isEmpty ? tr("Η περιγραφή αφαιρέθηκε") : tr("Η περιγραφή αποθηκεύτηκε"))
+    }
+
+    /// Custom playlist cover (JPEG bytes); removed with `removePlaylistCover`.
+    func uploadPlaylistCover(_ id: String, _ data: Data) {
+        guard !offline, !offlineForced else {
+            showToast(tr("Δεν γίνεται σε offline mode. Θα είναι διαθέσιμο μόλις συνδεθείς ξανά."))
+            return
+        }
+        Task {
+            guard let jpeg = Self.shrinkAvatar(data) else {
+                showToast(tr("Δεν ήταν δυνατό το άνοιγμα της φωτογραφίας"))
+                return
+            }
+            let old = playlists.first(where: { $0.id == id })?.imageUrl
+            do {
+                let url = try await api.putPlaylistImage(id, jpeg)
+                if let i = playlists.firstIndex(where: { $0.id == id }) { playlists[i].imageUrl = url }
+                social.collab = social.collab.map { $0.id == id ? { var p = $0; p.imageUrl = url; return p }() : $0 }
+                showToast(tr("Η φωτογραφία του playlist άλλαξε"))
+            } catch {
+                if let i = playlists.firstIndex(where: { $0.id == id }) { playlists[i].imageUrl = old }
+                if error.isUnauthorized { signOutLocal() } else { showToast(error.localizedDescription) }
+            }
+        }
+    }
+
+    func removePlaylistCover(_ id: String) {
+        guard !offline, !offlineForced else {
+            showToast(tr("Δεν γίνεται σε offline mode. Θα είναι διαθέσιμο μόλις συνδεθείς ξανά."))
+            return
+        }
+        let old = playlists.first(where: { $0.id == id })?.imageUrl
+        if let i = playlists.firstIndex(where: { $0.id == id }) { playlists[i].imageUrl = nil }
+        Task {
+            do { try await api.deletePlaylistImage(id) } catch {
+                if let i = playlists.firstIndex(where: { $0.id == id }) { playlists[i].imageUrl = old }
+                if error.isUnauthorized { signOutLocal() } else { showToast(error.localizedDescription) }
+            }
+        }
+    }
+
+    /// GDPR: saves `<user>-muse-data.json` on the Desktop (or asks where to put it).
+    func exportData() {
+        guard !offline, !offlineForced else {
+            showToast(tr("Δεν γίνεται σε offline mode. Θα είναι διαθέσιμο μόλις συνδεθείς ξανά."))
+            return
+        }
+        Task {
+            do {
+                let data = try await api.exportData()
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "muse-data.json"
+                panel.allowedContentTypes = [.json]
+                panel.canCreateDirectories = true
+                panel.message = tr("Πού να αποθηκευτεί το αρχείο δεδομένων (JSON)")
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                try data.write(to: url, options: .atomic)
+                showToast(tr("Αποθηκεύτηκε στο: \(url.lastPathComponent)"))
+            } catch {
+                if error.isUnauthorized { signOutLocal() } else { showToast(error.localizedDescription) }
+            }
+        }
     }
 
     func setPublic(_ id: String, _ on: Bool) {
@@ -655,15 +764,30 @@ final class Store: ObservableObject {
     }
 
     private var prefsTask: Task<Void, Never>?
-    /// Language + theme to the account (debounced), so the other devices follow.
+    /// Account prefs (debounced) ? language, theme, playback. Server merges; other devices follow via /me/state.
     func pushPrefs() {
         lastLocal = Date()
         prefsTask?.cancel()
         let t = theme
+        let shuffle = player?.shuffle.rawValue ?? defaults.integer(forKey: "shuffle")
+        let repeatMode = player?.repeatMode.rawValue ?? defaults.integer(forKey: "repeat")
+        let crossfade = Int(player?.crossfade ?? defaults.double(forKey: "crossfade"))
+        let saver = dataSaver
+        let radioOn = radio
+        let discord = discordStatusOn
         prefsTask = Task {
             try? await Task.sleep(nanoseconds: 800_000_000)
             if Task.isCancelled { return }
-            let body: [String: Any] = ["lang": L10n.lang, "theme": ["preset": t.preset, "a1": t.a1, "a2": t.a2, "tint": t.tint]]
+            let body: [String: Any] = [
+                "lang": L10n.lang,
+                "theme": ["preset": t.preset, "a1": t.a1, "a2": t.a2, "tint": t.tint],
+                "shuffle": shuffle,
+                "repeat": repeatMode,
+                "crossfade": crossfade,
+                "dataSaver": saver,
+                "radio": radioOn,
+                "discordRpc": discord,
+            ]
             _ = try? await api.call("PUT", "/me/prefs", json: body)
         }
     }
@@ -712,7 +836,7 @@ final class Store: ObservableObject {
             do {
                 lastLocal = Date()
                 avatarUrl = try await api.putAvatar(jpeg)
-                showToast(tr("Η φωτογραφία άλλαξε"))
+                showToast(tr("Η φωτογραφία σου άλλαξε"))
             } catch {
                 if error.isUnauthorized { signOutLocal() }
                 else { showToast(error.localizedDescription) }
@@ -739,7 +863,7 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Max ~1280 px JPEG (server still crops to 400²).
+    /// Max ~1280 px JPEG (server still crops to 400?).
     private static func shrinkAvatar(_ data: Data, maxSide: CGFloat = 1280) -> Data? {
         guard let img = NSImage(data: data) else { return nil }
         let src = img.size
@@ -762,7 +886,7 @@ extension Notification.Name {
 /* ---------------- Google / Discord sign-in ---------------- */
 
 /// Google / Discord sign-in through macOS: the page opens in the user's default browser (Safari,
-/// Chrome, Firefox…), where they are usually already signed in to Google / Discord. Only if macOS
+/// Chrome, Firefox?), where they are usually already signed in to Google / Discord. Only if macOS
 /// can't open it, Apple's sign-in window is used instead. Meanwhile it polls the server until the
 /// login is done (same flow as the other apps: /auth/<provider>/start?login_id=... then /auth/oauth/poll).
 @MainActor
@@ -772,9 +896,9 @@ final class OAuthFlow: NSObject, ObservableObject, ASWebAuthenticationPresentati
     private var session: ASWebAuthenticationSession?
     private var polling: Task<Void, Never>?
 
-    func start(provider: String, store: Store, done: @escaping @MainActor (String?) -> Void) {
+    func start(provider: String, store: Store, invite: String = "", done: @escaping @MainActor (String?) -> Void) {
         let loginId = UUID().uuidString.lowercased()
-        guard let url = API.shared.oauthStartURL(provider: provider, loginId: loginId) else {
+        guard let url = API.shared.oauthStartURL(provider: provider, loginId: loginId, invite: invite) else {
             done(tr("Δεν ήταν δυνατή η σύνδεση με τον server"))
             return
         }

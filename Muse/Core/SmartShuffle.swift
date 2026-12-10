@@ -318,4 +318,43 @@ enum SmartShuffle {
         }
         return guardGap(out, taste, history: history)
     }
+
+    /* ---------------- Made for you (Smart Mix + Discover) ---------------- */
+
+    /// Liked tracks (newest first), or up to 50 recent plays when there are no likes.
+    static func mixSeeds(liked: [Track], recentIds: [String], lib: Library) -> [Track] {
+        if !liked.isEmpty { return liked }
+        return recentIds.prefix(50).compactMap { lib.byId[$0] }
+    }
+
+    /// Familiar seeds interleaved with similar recommendations.
+    static func smartMixPlaylist(seeds: [Track], lib: Library, taste: Taste) -> [Track] {
+        guard !seeds.isEmpty else { return [] }
+        let fam = order(Array(seeds.prefix(30)), taste)
+        let n = smartCount(fam.count)
+        let famIds = Set(fam.map(\.id))
+        let recs = Array(recommend(base: seeds, lib: lib, taste: taste, n: n * 2 + 20).filter { !famIds.contains($0.id) }.prefix(n))
+        return smartMix(fam, recs, taste, history: [])
+    }
+
+    /// Similar-but-unheard tracks; fills with unheard library songs when short.
+    static func discoverPlaylist(seeds: [Track], lib: Library, taste: Taste, plays: [String: Int], day: Int) -> [Track] {
+        var heard = Set(taste.recent)
+        heard.formUnion(plays.keys)
+        var out: [Track] = seeds.isEmpty ? [] : recommend(base: seeds, lib: lib, taste: taste, n: 60).filter { !heard.contains($0.id) }
+        if out.count < 20 {
+            let have = Set(out.map(\.id))
+            var other = lib.tracks.filter { !heard.contains($0.id) && !have.contains($0.id) }
+            other.sort { a, b in hash(a.id, day) < hash(b.id, day) }
+            out += other.prefix(60 - out.count)
+        }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0.id).inserted }
+    }
+
+    private static func hash(_ s: String, _ salt: Int) -> UInt64 {
+        var h: UInt64 = 1469598103934665603 ^ UInt64(salt)
+        for b in s.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        return h
+    }
 }

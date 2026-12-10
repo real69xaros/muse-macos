@@ -118,6 +118,8 @@ struct BlendUser: Codable, Hashable, Identifiable {
 struct Playlist: Codable, Hashable, Identifiable {
     var id: String
     var name: String
+    /// Free text under the title (≤ 500 characters, "" = none).
+    var desc: String
     var trackIds: [String]
     var isPublic: Bool
     var ownerId: String
@@ -141,13 +143,14 @@ struct Playlist: Codable, Hashable, Identifiable {
     var myRole: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, trackIds, ownerId, ownerName, muse, blend, matchPercent, periodDays, users, message, key, colors, saved, saves, imageUrl, ownerAvatar, collaborative, myRole
+        case id, name, desc, trackIds, ownerId, ownerName, muse, blend, matchPercent, periodDays, users, message, key, colors, saved, saves, imageUrl, ownerAvatar, collaborative, myRole
         case isPublic = "public"
     }
 
     init(id: String, name: String, trackIds: [String] = []) {
         self.id = id
         self.name = name
+        self.desc = ""
         self.trackIds = trackIds
         isPublic = true
         ownerId = ""
@@ -165,6 +168,7 @@ struct Playlist: Codable, Hashable, Identifiable {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         name = c.v(.name, "")
+        desc = c.v(.desc, "")
         trackIds = c.v(.trackIds, [])
         isPublic = c.v(.isPublic, true)
         ownerId = c.v(.ownerId, "")
@@ -212,6 +216,18 @@ struct ThemePref: Codable, Hashable {
 struct Prefs: Codable, Hashable {
     var lang: String?
     var theme: ThemePref?
+    /// 0 off, 1 shuffle, 2 Smart Shuffle
+    var shuffle: Int?
+    /// 0 off, 1 all, 2 one — JSON key `repeat`
+    var repeatMode: Int?
+    var crossfade: Int?
+    var dataSaver: Bool?
+    var discordRpc: Bool?
+    var radio: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case lang, theme, shuffle, repeatMode = "repeat", crossfade, dataSaver, discordRpc, radio
+    }
 }
 
 struct UserState: Codable {

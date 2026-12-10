@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import QuartzCore
@@ -927,22 +928,46 @@ final class SocialStore: ObservableObject, PlayerJamHook {
     }
 
     @discardableResult
-    func joinJam(_ jamId: String) async -> Bool {
+    func joinJam(_ jamId: String, inviteToken: String? = nil) async -> Bool {
         do {
-            let j: Jam = try await api.ssend("POST", "/jams/\(enc(jamId))/join")
+            var path = "/jams/\(enc(jamId))/join"
+            var body: [String: Any] = [:]
+            if let t = inviteToken?.trimmingCharacters(in: .whitespaces), !t.isEmpty {
+                path += "?t=\(enc(t))"
+                body["inviteToken"] = t
+            }
+            let j: Jam = body.isEmpty
+                ? try await api.ssend("POST", path)
+                : try await api.ssend("POST", path, body)
             invites.jams.removeAll { $0.jamId == jamId }
             localChangeAt = .distantPast
             apply(j)
             store?.showToast(tr("Μπήκες στο Jam"))
             return true
         } catch {
-            if (error as? APIError)?.code == 410 {
-                store?.showToast(tr("Αυτό το Jam έχει τελειώσει"))
-            } else {
-                fail(error)
+            if let e = error as? APIError {
+                if e.code == 410 {
+                    store?.showToast(tr("Αυτό το Jam έχει τελειώσει"))
+                    return false
+                }
+                if e.code == 409 || e.message.contains("full") || e.message.contains("20/20") {
+                    store?.showToast(tr("Το Jam είναι γεμάτο (20/20)"))
+                    return false
+                }
             }
+            fail(error)
             return false
         }
+    }
+
+    func copyJamLink() {
+        guard let url = jam?.shareURL else {
+            store?.showToast(tr("Δεν υπάρχει σύνδεσμος πρόσκλησης για αυτό το Jam"))
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        store?.showToast(tr("Ο σύνδεσμος του Jam αντιγράφηκε"))
     }
 
     /// Exit jam: back to listening alone.

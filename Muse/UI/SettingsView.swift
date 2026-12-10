@@ -144,6 +144,12 @@ private struct DownloadSettings: View {
                         Text(tr("Τα τραγούδια που δεν έχεις κατεβάσει παίζουν σε 128 kbps αντί για την αρχική ποιότητα: περίπου 1 MB ανά λεπτό. Τα κατεβασμένα παίζουν πάντα από τη συσκευή.")).font(.caption).foregroundColor(Theme.muted)
                     }
                 }
+                Toggle(isOn: Binding(get: { store.radio }, set: { store.setRadio($0) })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(tr("Ραδιόφωνο"))
+                        Text(tr("Ανοιχτό από προεπιλογή: η μουσική δεν σταματάει ποτέ. Όταν τελειώνει η ουρά μπαίνουν παρόμοια τραγούδια με smart επιλογή. Κλείσ' το για να σταματάει στο τέλος. Η επιλογή συγχρονίζεται σε όλες τις συσκευές σου.")).font(.caption).foregroundColor(Theme.muted)
+                    }
+                }
                 HStack {
                     Button(tr("Εμφάνιση στο Finder")) {
                         NSWorkspace.shared.open(Keychain.dir.appendingPathComponent("Downloads", isDirectory: true))
@@ -232,6 +238,37 @@ private struct AccountSettings: View {
                 Toggle(tr("Κοινοποίηση της δραστηριότητάς μου"), isOn: Binding(get: { social.me.shareActivity }, set: { social.setShareActivity($0) }))
                 Text(tr("Όταν είναι ανενεργό, οι φίλοι σου δεν βλέπουν τι ακούς.")).font(.caption).foregroundColor(Theme.muted)
             }
+            // Discord status: works with the Discord app open (Discord's own RPC); linking the
+            // account adds the status on the profile even with the app closed (same as PC/iPhone).
+            Section {
+                Toggle(tr("Δείξε στο Discord τι ακούω"), isOn: Binding(get: { store.discordStatusOn }, set: { store.setDiscordStatus($0) }))
+                switch store.discordLinked {
+                case nil:
+                    Text(tr("Έλεγχος…")).foregroundColor(Theme.muted)
+                case .some(let name) where !name.isEmpty:
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill").foregroundColor(Theme.accent)
+                        Text(name == "-" ? tr("Συνδεδεμένος. Το status σου φαίνεται και με κλειστό το Discord, σε όλες τις συσκευές.") : tr("Συνδεδεμένος ως \(name). Το status σου φαίνεται και με κλειστό το Discord, σε όλες τις συσκευές."))
+                    }
+                    .font(.callout)
+                    Button(tr("Αποσύνδεση"), role: .destructive) { store.unlinkDiscord() }
+                default:
+                    if store.discordLinking {
+                        Text(tr("Ολοκλήρωσε τη σύνδεση στον browser που άνοιξε…")).foregroundColor(Theme.muted)
+                    } else {
+                        Button {
+                            store.linkDiscord { NSWorkspace.shared.open($0) }
+                        } label: {
+                            Label(tr("Σύνδεση λογαριασμού Discord"), systemImage: "link")
+                        }
+                    }
+                }
+            } header: {
+                Text("Discord")
+            } footer: {
+                Text(tr("Σύνδεσε τον λογαριασμό σου στο Discord για να φαίνεται τι ακούς και με κλειστό το Discord, από υπολογιστή και κινητό. Χωρίς σύνδεση, το status εμφανίζεται όσο τρέχει το Discord."))
+            }
+            .task { await store.refreshDiscordLink() }
             Section {
                 switch store.prentzasLinked {
                 case nil:

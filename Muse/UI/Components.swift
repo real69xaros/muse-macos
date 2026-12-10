@@ -201,6 +201,7 @@ struct TrackActions: View {
 
     var body: some View {
         Button { player.playNext([track.id]) } label: { Label(tr("Αναπαραγωγή μετά"), systemImage: "text.insert") }
+        Button { player.startRadio(track) } label: { Label(tr("Ραδιόφωνο τραγουδιού"), systemImage: "dot.radiowaves.left.and.right") }
         Button { player.addToQueue([track.id]) } label: { Label(tr("Προσθήκη στην ουρά"), systemImage: "text.badge.plus") }
         if social.jam != nil {
             Button { social.jamEnqueue([track.id], next: false) } label: { Label(tr("Προσθήκη στην ουρά του Jam"), systemImage: "headphones") }

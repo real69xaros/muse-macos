@@ -877,5 +877,9 @@
  "• {} τραγούδια{}": "• {} songs{}",
  "…και {} ακόμα": "…and {} more",
  "Καθυστέρηση ήχου στο Jam": "Jam audio offset",
- "Ανέβασέ το αν αυτή η συσκευή ακούγεται πίσω (Bluetooth)": "Turn up if this device sounds late (Bluetooth)"
+ "Ανέβασέ το αν αυτή η συσκευή ακούγεται πίσω (Bluetooth)": "Turn up if this device sounds late (Bluetooth)",
+ "Η περιγραφή αφαιρέθηκε": "Description removed",
+ "Η φωτογραφία σου άλλαξε": "Your photo changed",
+ "Μου αρέσει": "I like it",
+ "Πού να αποθηκευτεί το αρχείο δεδομένων (JSON)": "Where to save the data file (JSON)"
 }

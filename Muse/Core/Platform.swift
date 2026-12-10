@@ -382,13 +382,17 @@ enum ShareLinks {
     }
 }
 
-/* ---------------- Discord status: needs the Discord SDK for macOS (not bundled yet) ---------------- */
+/* ---------------- Discord status ---------------- */
 
+/// Same flow as the PC / Android apps: account linking (browser) + Discord's own presence API,
+/// so the status shows even with the Discord app closed; the app's local socket as the fallback.
+/// See `Discord.swift`.
 @MainActor
 enum DiscordStatus {
-    static func setToken(appId: UInt64, token: String) {}
-    static func clear() {}
-    static var active: Bool { false }
+    static func setToken(appId: UInt64, token: String) { DiscordPresence.shared.setToken(token) }
+    static func clearToken() { DiscordPresence.shared.setToken(nil) }
+    static func set(_ np: DiscordNowPlaying?) { DiscordPresence.shared.set(np) }
+    static func clear() { DiscordPresence.shared.clear() }
 }
 
 /* ---------------- speakers (Core Audio output devices) ---------------- */

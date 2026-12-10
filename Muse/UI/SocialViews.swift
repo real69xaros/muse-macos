@@ -535,7 +535,7 @@ struct JamCapsule: View {
             Button { social.showJam = true } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "person.2.wave.2.fill").font(.callout.weight(.semibold))
-                    Text(tr("Jam · \(j.members.count) άτομα")).font(.callout.weight(.bold)).lineLimit(1)
+                    Text(tr("Jam · \(j.capacityLabel)")).font(.callout.weight(.bold)).lineLimit(1)
                     HStack(spacing: -7) {
                         ForEach(j.members.prefix(4)) { m in
                             Avatar(m, size: 20).overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1.5))
@@ -641,7 +641,7 @@ struct JamSheet: View {
                 }
             }
 
-            Section(tr("\(j.members.count) άτομα")) {
+            Section(tr("\(j.capacityLabel) άτομα")) {
                 ForEach(j.members) { m in
                     HStack {
                         UserRow(user: m, subtitle: m.id == j.adminId ? tr("Διαχειριστής") : nil)
@@ -674,6 +674,9 @@ struct JamSheet: View {
                         }
                     }
                 }
+                Button { social.copyJamLink() } label: { Label(tr("Αντιγραφή συνδέσμου"), systemImage: "link") }
+                    .buttonStyle(.plain)
+                    .foregroundColor(Theme.accent2)
                 Button { inviting = true } label: { Label(tr("Πρόσκληση φίλων"), systemImage: "person.badge.plus") }
                     .buttonStyle(.plain)
                     .foregroundColor(Theme.accent2)

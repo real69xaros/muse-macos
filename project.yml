@@ -19,6 +19,8 @@ targets:
       - path: Muse/UI
       - path: Muse/Resources/i18n
         buildPhase: resources
+      - path: Muse/Resources/Rewind
+        buildPhase: resources
       - path: Muse/Assets.xcassets
     info:
       path: Muse/Info.plist

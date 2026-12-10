@@ -1,6 +1,6 @@
 import Foundation
 
-/// HTTP error from the server (network problems are URLErrors → offline mode).
+/// HTTP error from the server (network problems are URLErrors > offline mode).
 struct APIError: LocalizedError {
     let code: Int
     let message: String
@@ -100,8 +100,11 @@ final class API {
         return withToken(s + (s.contains("?") ? "&" : "?") + "size=\(size)")
     }
 
-    func oauthStartURL(provider: String, loginId: String) -> URL? {
-        URL(string: urlString("/auth/\(provider)/start?login_id=\(enc(loginId))"))
+    func oauthStartURL(provider: String, loginId: String, invite: String = "") -> URL? {
+        var path = "/auth/\(provider)/start?login_id=\(enc(loginId))"
+        let inv = invite.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !inv.isEmpty { path += "&invite=\(enc(inv))" }
+        return URL(string: urlString(path))
     }
 
     @discardableResult
@@ -134,6 +137,11 @@ final class API {
         let (_, data, _) = try await call("GET", path)
         return try decoder.decode(T.self, from: data)
     }
+    /// Whatever the server answered (status 200 always) - for endpoints that return `null` / no JSON.
+    func getAny(_ path: String) async -> [String: Any] {
+        guard let (_, data, _) = try? await call("GET", path) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
 
     func send<T: Decodable>(_ method: String, _ path: String, _ body: [String: Any]) async throws -> T {
         let (_, data, _) = try await call(method, path, json: body)
@@ -158,7 +166,7 @@ final class API {
     func me() async throws -> User { (try await get("/auth/me") as UserWrap).user }
     func updateMe(name: String) async throws -> User { (try await send("PATCH", "/me", ["name": name]) as UserWrap).user }
 
-    /// PUT /me/avatar — raw image bytes (server crops/resizes to JPEG). Returns the new `/media/…` URL.
+    /// PUT /me/avatar - raw image bytes (server crops/resizes to JPEG). Returns the new `/media/` URL.
     func putAvatar(_ jpeg: Data) async throws -> String {
         let (_, data, _) = try await call("PUT", "/me/avatar", raw: jpeg, contentType: "application/octet-stream")
         let o = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -166,6 +174,24 @@ final class API {
         return url
     }
     func deleteAvatar() async throws { try await call("DELETE", "/me/avatar") }
+
+    /// PUT /playlists/:id/image - raw image bytes; returns the new `/media/` URL.
+    func putPlaylistImage(_ id: String, _ jpeg: Data) async throws -> String {
+        let (_, data, _) = try await call("PUT", "/playlists/\(enc(id))/image", raw: jpeg, contentType: "application/octet-stream")
+        let o = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        guard let url = o["imageUrl"] as? String else { throw APIError(code: 500, message: "upload failed") }
+        return url
+    }
+    func deletePlaylistImage(_ id: String) async throws { try await call("DELETE", "/playlists/\(enc(id))/image") }
+
+    /// GET /me/export (GDPR): the whole account as pretty-printed JSON.
+    func exportData() async throws -> Data {
+        let (_, data, _) = try await call("GET", "/me/export")
+        guard (try? JSONSerialization.jsonObject(with: data)) != nil else {
+            throw APIError(code: 500, message: tr("Το αρχείο εξαγωγής δεν είναι έγκυρο JSON"))
+        }
+        return data
+    }
 
     /// nil when nothing changed since `etag` (HTTP 304).
     func state(etag: String) async throws -> (UserState, String)? {
@@ -193,7 +219,7 @@ final class API {
     func artistInfo(_ name: String) async -> ArtistInfo? { try? await get("/artists/\(enc(name))/info") }
 
     func putPlaylist(_ p: Playlist) async throws {
-        try await call("PUT", "/playlists/\(enc(p.id))", json: ["name": p.name, "public": p.isPublic, "trackIds": p.trackIds])
+        try await call("PUT", "/playlists/\(enc(p.id))", json: ["name": p.name, "public": p.isPublic, "trackIds": p.trackIds, "desc": p.desc])
     }
     func getPlaylist(_ id: String) async throws -> Playlist { try await get("/playlists/\(enc(id))") }
     func savePlaylist(_ id: String, _ on: Bool) async throws { try await call(on ? "PUT" : "DELETE", "/playlists/\(enc(id))/save") }
@@ -226,6 +252,13 @@ final class API {
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
     func discordUnlink() async throws { try await call("DELETE", "/me/discord") }
+    /// Access token for the status (the server refreshes it); nil = not linked for status.
+    func discordToken() async -> (appId: UInt64, token: String)? {
+        let o = await getAny("/me/discord/token")
+        guard let tok = o["accessToken"] as? String, !tok.isEmpty else { return nil }
+        let app = (o["appId"] as? NSNumber)?.uint64Value ?? (o["appId"] as? String).flatMap { UInt64($0) } ?? DiscordPresence.appID
+        return (app, tok)
+    }
     /* ---- Prentzas ID linked as an extra sign-in method ---- */
     func prentzasStatus() async throws -> [String: Any] {
         let (_, data, _) = try await call("GET", "/me/prentzas")
@@ -247,16 +280,6 @@ final class API {
     func nowPlaying(_ trackId: String?, next: String? = nil) async throws {
         try await call("POST", "/me/now-playing", json: ["trackId": trackId.map { $0 as Any } ?? NSNull(), "nextId": next.map { $0 as Any } ?? NSNull(), "low": dataSaver] as [String: Any])
     }
-    /// (appId, accessToken) for the SDK; throws (404) when not linked.
-    func discordToken() async throws -> (UInt64, String) {
-        let (_, data, _) = try await call("GET", "/me/discord/token")
-        let o = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        guard let tok = o["accessToken"] as? String, let app = (o["appId"] as? String).flatMap(UInt64.init) ?? (o["appId"] as? NSNumber)?.uint64Value else {
-            throw APIError(code: 0, message: "no token")
-        }
-        return (app, tok)
-    }
-
     func oauthPoll(_ loginId: String) async throws -> Auth? {
         let (code, data, _) = try await call("GET", "/auth/oauth/poll?login_id=\(enc(loginId))")
         if code == 202 || data.isEmpty { return nil }

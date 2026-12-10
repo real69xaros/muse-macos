@@ -8,6 +8,7 @@ struct HomeView: View {
     @EnvironmentObject var router: Router
     @State private var topArtistsMemo = Memo<[Artist]>()
     @State private var rediscoverMemo = Memo<[Album]>()
+    @State private var showRewind = false
 
     private var greeting: String {
         let h = Calendar.current.component(.hour, from: Date())
@@ -78,6 +79,11 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.top, 26)
+                if store.rewindEnabled {
+                    RewindBanner(year: Store.rewindYear()) { showRewind = true }
+                        .padding(.horizontal, 28)
+                        .padding(.top, 18)
+                }
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 10)], spacing: 10) {
                     ForEach(quick) { q in QuickCard(item: q) }
@@ -87,6 +93,20 @@ struct HomeView: View {
 
                 if store.loadingLibrary && store.library.tracks.isEmpty {
                     ProgressView().frame(maxWidth: .infinity).padding(50)
+                }
+                Shelf(title: tr("Φτιαγμένα για σένα")) {
+                    MixCard(
+                        title: "Smart Mix ✦",
+                        sub: tr("Τα αγαπημένα σου και παρόμοια τραγούδια, ανακατεμένα έξυπνα"),
+                        colors: [Color(red: 0.545, green: 0.271, blue: 0.710), Color(red: 0.769, green: 0.353, blue: 0.557), Color(red: 0.949, green: 0.451, blue: 0.361)],
+                        route: .mixSmart
+                    )
+                    MixCard(
+                        title: "Discover",
+                        sub: tr("Τραγούδια που δεν έχεις ακούσει ακόμα"),
+                        colors: [Color(red: 0.094, green: 0.392, blue: 0.671), Color(red: 0.047, green: 0.651, blue: 0.471)],
+                        route: .mixDiscover
+                    )
                 }
                 if !store.charts.isEmpty {
                     Shelf(title: tr("Φτιαγμένα από το Muse")) {
@@ -123,6 +143,12 @@ struct HomeView: View {
             LinearGradient(colors: [Theme.accent.opacity(0.38), Theme.bg], startPoint: .top, endPoint: .init(x: 0.5, y: 0.45))
         )
         .navigationTitle(tr("Αρχική"))
+        .sheet(isPresented: $showRewind) {
+            RewindView(year: Store.rewindYear())
+                .environmentObject(store)
+                .environmentObject(player)
+                .frame(minWidth: 980, minHeight: 700)
+        }
         .toolbar {
             ToolbarItem {
                 Button { Task { await store.loadLibrary() } } label: { Label(tr("Ανανέωση"), systemImage: "arrow.clockwise") }

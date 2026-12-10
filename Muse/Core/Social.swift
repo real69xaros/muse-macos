@@ -393,9 +393,12 @@ struct Jam: Decodable, Equatable {
     var anchorPositionMs: Int64
     /// The server sent `anchorMs` (> 0): it understands `atMs` on /next (early, gapless reports).
     var hasAnchor: Bool
+    var inviteToken: String?
+    var memberCount: Int
+    var maxMembers: Int
 
     enum CodingKeys: String, CodingKey {
-        case id, ended, adminId, everyoneControls, chatId, chatName, members, invited, isMember, canControl, trackId, positionMs, playing, queue, version, serverMs, updatedMs, anchorMs, anchorPositionMs
+        case id, ended, adminId, everyoneControls, chatId, chatName, members, invited, isMember, canControl, trackId, positionMs, playing, queue, version, serverMs, updatedMs, anchorMs, anchorPositionMs, inviteToken, memberCount, maxMembers
     }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -420,12 +423,28 @@ struct Jam: Decodable, Equatable {
         hasAnchor = (anchor ?? 0) > 0
         anchorMs = hasAnchor ? (anchor ?? serverMs) : serverMs
         anchorPositionMs = c.opt(.anchorPositionMs) ?? positionMs
+        inviteToken = c.opt(.inviteToken)
+        memberCount = c.v(.memberCount, 0)
+        maxMembers = c.v(.maxMembers, 20)
     }
     /// Song position (ms) the Jam's timeline holds at server time `t` (negative = not started yet).
     func target(at t: Double) -> Double {
         playing ? Double(anchorPositionMs) + (t - Double(anchorMs)) : Double(anchorPositionMs)
     }
     func isAdmin(_ userId: String) -> Bool { adminId == userId }
+    var capacityLabel: String {
+        let n = memberCount > 0 ? memberCount : members.count
+        let max = maxMembers > 0 ? maxMembers : 20
+        return "\(n)/\(max)"
+    }
+    var shareURL: URL? {
+        guard let t = inviteToken?.trimmingCharacters(in: .whitespaces), !t.isEmpty else { return nil }
+        var allowed = CharacterSet()
+        allowed.insert(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        let eid = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+        let et = t.addingPercentEncoding(withAllowedCharacters: allowed) ?? t
+        return URL(string: "https://usemuse.space/j/\(eid)?t=\(et)")
+    }
 }
 
 /// GET /time

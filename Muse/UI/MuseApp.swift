@@ -84,6 +84,13 @@ struct MuseMacApp: App {
             router.open(.playlist(id))
             return
         }
+        if case .jam(let id, let token) = link {
+            Task {
+                guard store.phase == .signedIn else { pendingLink = link; return }
+                _ = await social.joinJam(id, inviteToken: token)
+            }
+            return
+        }
         // before boot ends wait: the saved queue is restored then and would replace a song started now
         if !booted || !handle(link, last: libraryReady) { pendingLink = link }
     }
@@ -99,6 +106,11 @@ struct MuseMacApp: App {
     /// Opens the link. Returns false when it isn't in the library yet and the library is still loading
     /// (`last` false): the caller keeps it for later. With `last` true a missing item shows a toast.
     @MainActor private func handle(_ link: MuseLink, last: Bool) -> Bool {
+        if case .jam(let id, let token) = link {
+            guard store.phase == .signedIn else { return false }
+            Task { _ = await social.joinJam(id, inviteToken: token) }
+            return true
+        }
         let lib = store.library
         switch link {
         case .playlist(let id):
@@ -123,6 +135,8 @@ struct MuseMacApp: App {
                 return last
             }
             show(.artist(key))
+        case .jam:
+            break
         }
         return true
     }
@@ -142,11 +156,13 @@ enum MuseLink {
     case album(String)
     case artist(String)
     case playlist(String)
+    case jam(id: String, token: String)
 
     init?(_ url: URL) {
         guard let scheme = url.scheme?.lowercased() else { return nil }
         // Split the raw (still encoded) path so an encoded "/" inside an artist name stays in one piece.
-        let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? url.path
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let raw = comps?.percentEncodedPath ?? url.path
         let parts = raw.split(separator: "/").map { String($0).removingPercentEncoding ?? String($0) }
         let kind: String
         let value: String
@@ -160,6 +176,7 @@ enum MuseLink {
             case "a": kind = "album"
             case "ar": kind = "artist"
             case "p": kind = "playlist"
+            case "j": kind = "jam"
             default: return nil
             }
             value = parts[1]
@@ -180,6 +197,13 @@ enum MuseLink {
             let name = value.trimmingCharacters(in: .whitespaces).lowercased()
             guard !name.isEmpty else { return nil }
             self = .artist(name)
+        case "jam":
+            guard MuseLink.validId(value) else { return nil }
+            let token = (comps?.queryItems?.first(where: { $0.name == "t" })?.value ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            guard !token.isEmpty, token.count <= 128,
+                  token.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return nil }
+            self = .jam(id: value, token: token)
         default:
             return nil
         }
