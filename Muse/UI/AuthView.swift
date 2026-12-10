@@ -203,7 +203,7 @@ private struct SignupSheet: View {
     @State private var name = ""
     @State private var email = ""
     @State private var password = ""
-    @State private var repeat = ""
+    @State private var repeatPassword = ""
     @State private var invite = ""
     @State private var busy = false
     @State private var waitingBrowser = false
@@ -214,7 +214,7 @@ private struct SignupSheet: View {
         !name.trimmingCharacters(in: .whitespaces).isEmpty
             && email.contains("@")
             && password.count >= 8
-            && password == repeat
+            && password == repeatPassword
             && !invite.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
@@ -231,7 +231,7 @@ private struct SignupSheet: View {
                 field(tr("Όνομα"), text: $name, secure: false)
                 field(tr("Email"), text: $email, secure: false)
                 field(tr("Κωδικός"), text: $password, secure: true)
-                field(tr("Επανάληψη κωδικού"), text: $repeat, secure: true)
+                field(tr("Επανάληψη κωδικού"), text: $repeatPassword, secure: true)
                 field(tr("Κωδικός πρόσκλησης (αν έχεις)"), text: $invite, secure: false)
                 Text(tr("Η εγγραφή γίνεται μόνο με πρόσκληση. Χρειάζεσαι έγκυρο κωδικό πρόσκλησης."))
                     .font(.caption)
