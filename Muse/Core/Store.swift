@@ -595,7 +595,6 @@ final class Store: ObservableObject {
             do {
                 let url = try await api.putPlaylistImage(id, jpeg)
                 if let i = playlists.firstIndex(where: { $0.id == id }) { playlists[i].imageUrl = url }
-                social.collab = social.collab.map { $0.id == id ? { var p = $0; p.imageUrl = url; return p }() : $0 }
                 showToast(tr("Η φωτογραφία του playlist άλλαξε"))
             } catch {
                 if let i = playlists.firstIndex(where: { $0.id == id }) { playlists[i].imageUrl = old }

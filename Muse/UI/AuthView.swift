@@ -332,9 +332,9 @@ private struct SignupSheet: View {
     private func field(_ title: String, text: Binding<String>, secure: Bool) -> some View {
         Group {
             if secure {
-                SecureField(title, text: text).textContentType(.newPassword)
+                SecureField(title, text: text).textContentType(.password)
             } else {
-                TextField(title, text: text).textContentType(title == tr("Email") ? .emailAddress : .name)
+                TextField(title, text: text).textContentType(title == tr("Email") ? .username : nil)
             }
         }
         .textFieldStyle(.plain)

@@ -1,3 +1,4 @@
+import SwiftUI
 
 /// Twinkling four-point stars drifting up; they pop in one by one when the story opens.
 struct Sparkles: View {
